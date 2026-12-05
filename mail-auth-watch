@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""mail-auth-watch — warn about spoofed and phishing email arriving in Vivaldi Mail.
+
+License: GPL-3.0-or-later. Linux only.
+
+Vivaldi Mail stores every message as a plain .eml file. When mail arrives, your
+provider records its SPF / DKIM / DMARC verdicts in an "Authentication-Results"
+header. This watches the mail folder, reads that header on each new message,
+checks for common spoofing tricks, and pops up a desktop notification when
+something looks wrong. Spoofing and phishing are only reported; the one thing
+it ever moves is an email with a dangerous attachment (see below).
+
+Each new message is also handed to the running ClamAV daemon (clamdscan
+--fdpass, about 0.1 s per message). ClamAV's phishing checks (phishing
+signatures, URL checks, cloaked links, spoofed link domains) only look at email
+and web content, so this only costs anything for mail. If clamd isn't running,
+the ClamAV check is skipped and the SPF/DKIM/DMARC checks still run.
+(If you also run maldet, you can have it ignore ClamAV's phishing and
+risky-attachment-type hits with ignore_sigs, and leave email to this script;
+see the README.)
+
+Attachment quarantine: when ClamAV flags a new email's attachment (a risky
+attachment type or real malware), the .eml file is moved to
+~/.local/share/mail-quarantine/ (permissions 000, so nothing can open it) and the
+popup says so. Phishing hits are not moved. The copy on the mail server is not
+touched, so delete the email in Vivaldi as well.
+
+Usage:
+  mail-auth-watch                 watch for new mail (what the user service runs)
+  mail-auth-watch --check FILE    check one .eml file and print the verdict
+  mail-auth-watch --scan-all      check every message already stored, print a summary
+                                  (add --alerts-only to list only suspicious ones)
+                                  (add --quarantine to also quarantine flagged attachments)
+  mail-auth-watch --list-quarantine      show quarantined emails
+  mail-auth-watch --restore QFILE        put a quarantined email back where it was
+  add --no-clamav to any of these to skip the ClamAV check
+"""
+
+import argparse
+import os
+import shutil
+import re
+import subprocess
+import sys
+import time
+from email import policy
+from email.parser import BytesParser
+from email.utils import getaddresses
+from pathlib import Path
+
+# Override with MAIL_AUTH_WATCH_DIR, e.g. for another Vivaldi profile or Flatpak.
+MAIL_DIR = Path(os.environ.get("MAIL_AUTH_WATCH_DIR",
+                               Path.home() / ".config/vivaldi/Default/Mail")).expanduser()
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "mail-auth-watch"
+LOG_FILE = STATE_DIR / "log.txt"
+SEEN_FILE = STATE_DIR / "seen.txt"
+QUAR_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "mail-quarantine"
+QUAR_INDEX = QUAR_DIR / "index.tsv"   # time, quarantined file, original path, signature
+QUARANTINE_KINDS = ("(risky attachment)", "(malware)")
+SKIP_DIRS = {"attached-pending"}      # attachments of mail being composed
+CLAMDSCAN = os.environ.get("CLAMDSCAN", "clamdscan")
+USE_CLAMAV = True                     # turned off by --no-clamav
+
+# Second-level suffixes where the "organisation" domain has three labels
+# (example.co.uk). Not exhaustive, just the common ones.
+MULTI_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz",
+    "co.jp", "co.in", "com.br", "com.mx", "co.za", "com.cn", "com.tr", "com.sg",
+}
+
+
+# --- helpers -------------------------------------------------------------------
+
+def org_domain(domain):
+    """Rough 'organisational domain': mail.paypal.com -> paypal.com."""
+    domain = (domain or "").lower().strip().strip(".").strip(">")
+    parts = domain.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in MULTI_SUFFIXES:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else domain
+
+
+def addr_domain(addr):
+    return addr.rsplit("@", 1)[-1].lower() if addr and "@" in addr else ""
+
+
+def first_address(value):
+    """(display name, address) of the first address in a header value."""
+    if not value:
+        return "", ""
+    pairs = getaddresses([str(value)])
+    return pairs[0] if pairs else ("", "")
+
+
+def parse_auth_results(value):
+    """Pull spf / dkim / dmarc verdicts and their domains from one
+    Authentication-Results header."""
+    text = re.sub(r"\([^)]*\)", " ", str(value))      # drop (comments)
+    res = {"spf": None, "dkim": [], "dmarc": None,
+           "spf_domain": "", "dmarc_domain": ""}
+    for m in re.finditer(r"\b(spf|dkim|dmarc)\s*=\s*([a-z]+)([^;]*)", text, re.I):
+        method, result, rest = m.group(1).lower(), m.group(2).lower(), m.group(3)
+        if method == "spf":
+            if res["spf"] is None:
+                res["spf"] = result
+                d = re.search(r"smtp\.mailfrom\s*=\s*\S*?@?([\w.-]+\.[a-z]{2,})", rest, re.I)
+                res["spf_domain"] = d.group(1).lower() if d else ""
+        elif method == "dkim":
+            d = re.search(r"header\.(?:d|i)\s*=\s*@?([\w.-]+)", rest, re.I)
+            res["dkim"].append((result, d.group(1).lower() if d else ""))
+        elif method == "dmarc":
+            if res["dmarc"] is None:
+                res["dmarc"] = result
+                d = re.search(r"header\.from\s*=\s*([\w.-]+)", rest, re.I)
+                res["dmarc_domain"] = d.group(1).lower() if d else ""
+    return res
+
+
+def clamav_scan(paths):
+    """Ask the running clamd about these files. Returns {path: signature} for
+    hits, or None if clamd couldn't be asked (not installed / not running)."""
+    if not USE_CLAMAV or not paths:
+        return {}
+    try:
+        r = subprocess.run([CLAMDSCAN, "--fdpass", "--no-summary", "--infected", *map(str, paths)],
+                           capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode not in (0, 1):               # 2 = error (e.g. clamd down)
+        return None
+    hits = {}
+    for line in r.stdout.splitlines():
+        m = re.match(r"^(.*): (\S+) FOUND$", line)
+        if m:
+            hits[m.group(1)] = m.group(2)
+    return hits
+
+
+# Attachment-type checks: risky *kinds* of attachment rather than known malware.
+# maldet ignores these (ignore_sigs) so files on disk aren't quarantined for being
+# that type; this script still reports them for email.
+RISKY_ATTACHMENT = re.compile(r"Foxhole|Heuristics\.Encrypted|ContainsMacros", re.I)
+
+
+def clamav_problem(sig):
+    if "phish" in sig.lower():
+        kind = "phishing"
+    elif RISKY_ATTACHMENT.search(sig):
+        kind = "risky attachment"
+    else:
+        kind = "malware"
+    return kind, f"ClamAV: {sig} ({kind})"
+
+
+# --- the actual check ----------------------------------------------------------
+
+def check_message(path, clam_sig=None):
+    """Return (level, summary, problems). level: 'alert', 'warn', 'ok', 'unknown'.
+    clam_sig: ClamAV's verdict if already known (scan-all); otherwise clamd is asked."""
+    with open(path, "rb") as fh:
+        msg = BytesParser(policy=policy.default).parse(fh, headersonly=True)
+
+    from_name, from_addr = first_address(msg.get("From"))
+    _, reply_addr = first_address(msg.get("Reply-To"))
+    subject = str(msg.get("Subject", "(no subject)")).strip()
+    from_dom = addr_domain(from_addr)
+    from_org = org_domain(from_dom)
+    summary = f"{from_name or from_addr} <{from_addr}> — {subject}"
+
+    alerts, warns = [], []
+
+    # 0. ClamAV (phishing signatures, URL checks, malicious attachments)
+    clam_note = []
+    if clam_sig is None:
+        hits = clamav_scan([path])
+        if hits is None and USE_CLAMAV:
+            clam_note = ["ClamAV check skipped (clamd not reachable)"]
+        clam_sig = None if hits is None else hits.get(str(path))
+    if clam_sig:
+        alerts.append(clamav_problem(clam_sig)[1])
+
+    # 1. Display name pretending to be a different address,
+    #    e.g.  "service@paypal.com" <x@evil.example>
+    m = re.search(r"[\w.+-]+@([\w-]+\.[\w.-]+)", from_name or "")
+    if m and org_domain(m.group(1)) != from_org:
+        alerts.append(f"display name shows {m.group(0)} but the real sender is {from_addr}")
+
+    # 2. Authentication results — the topmost header was added by your provider
+    auth_headers = msg.get_all("Authentication-Results") or []
+    if not auth_headers:
+        level = "alert" if alerts else "unknown"
+        problems = alerts + ["no Authentication-Results header (sent mail, or provider didn't check)"] + clam_note
+        return level, summary, problems
+
+    ar = parse_auth_results(auth_headers[0])
+    spf, dmarc, dkim = ar["spf"], ar["dmarc"], ar["dkim"]
+    dkim_pass_domains = [d for r, d in dkim if r == "pass"]
+    dkim_aligned = any(org_domain(d) == from_org for d in dkim_pass_domains if d)
+    spf_aligned = spf == "pass" and (not ar["spf_domain"] or org_domain(ar["spf_domain"]) == from_org)
+
+    if dmarc == "fail":
+        alerts.append(f"DMARC failed — the message is not authorised to use {ar['dmarc_domain'] or from_dom}")
+    if spf in ("fail", "softfail") and not dkim_aligned:
+        alerts.append(f"SPF {spf} and no valid DKIM signature for {from_dom}")
+    if any(r == "fail" for r, _ in dkim) and not dkim_aligned:
+        warns.append("DKIM signature failed (message may have been altered)")
+    if from_dom and not (dkim_aligned or spf_aligned) and dmarc != "pass":
+        if dkim_pass_domains:
+            warns.append(f"signed by {', '.join(sorted(set(dkim_pass_domains)))}, not by {from_dom}")
+        elif dmarc is None and spf in (None, "none", "neutral"):
+            warns.append(f"nothing verifies that this really came from {from_dom}")
+
+    # 3. Replies would go somewhere else
+    if reply_addr and from_org and org_domain(addr_domain(reply_addr)) != from_org:
+        (alerts if alerts else warns).append(f"replies go to {reply_addr}, not {from_dom}")
+
+    verdict = f"SPF={spf or '-'} DKIM={','.join(r for r, _ in dkim) or '-'} DMARC={dmarc or '-'}"
+    if alerts:
+        return "alert", summary, alerts + [verdict] + clam_note
+    if warns:
+        return "warn", summary, warns + [verdict] + clam_note
+    return "ok", summary, [verdict] + clam_note
+
+
+# --- output --------------------------------------------------------------------
+
+def log(line):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOG_FILE, "a") as fh:
+        fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+
+
+def quarantine(path, sig):
+    """Move a flagged email out of Vivaldi's folder. Returns the new path or None."""
+    src = Path(path)
+    if not src.is_file():                        # maldet may already have taken it
+        return None
+    QUAR_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(QUAR_DIR, 0o700)
+    dest = QUAR_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{src.name}"
+    n = 1
+    while dest.exists():
+        dest = QUAR_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{n}-{src.name}"
+        n += 1
+    shutil.move(str(src), str(dest))
+    os.chmod(dest, 0o000)
+    with open(QUAR_INDEX, "a") as fh:
+        fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{dest}\t{src}\t{sig}\n")
+    log(f"QUARANTINED {src} -> {dest} ({sig})")
+    return dest
+
+
+def quarantine_if_needed(path, problems):
+    clam = [p for p in problems if p.startswith("ClamAV: ")]
+    if clam and any(k in clam[0] for k in QUARANTINE_KINDS):
+        sig = clam[0].split(" ", 2)[1]
+        try:
+            dest = quarantine(path, sig)
+        except OSError as e:
+            log(f"ERROR quarantining {path}: {e}")
+            problems.append(f"could NOT quarantine: {e}")
+            return None
+        if dest:
+            problems.append("moved to quarantine (~/.local/share/mail-quarantine); delete the email in Vivaldi too")
+        return dest
+    return None
+
+
+def list_quarantine():
+    if not QUAR_INDEX.exists():
+        print("quarantine is empty"); return
+    for line in QUAR_INDEX.read_text().splitlines():
+        t, q, orig, sig = (line.split("\t") + ["", "", "", ""])[:4]
+        state = "still quarantined" if Path(q).exists() else "restored/deleted"
+        print(f"{t}  {sig}  [{state}]\n    {q}\n    was: {orig}")
+
+
+def restore(qfile):
+    q = Path(qfile).expanduser().resolve()
+    orig = None
+    if QUAR_INDEX.exists():
+        for line in QUAR_INDEX.read_text().splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and Path(parts[1]) == q:
+                orig = Path(parts[2])
+    if orig is None:
+        sys.exit(f"not found in quarantine index: {q}")
+    if orig.exists():
+        sys.exit(f"something already exists at {orig}; not overwriting")
+    os.chmod(q, 0o600)
+    orig.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(q), str(orig))
+    # remember it so the watcher doesn't quarantine it again
+    with open(SEEN_FILE, "a") as fh:
+        fh.write(str(orig) + "\n")
+    log(f"RESTORED {q} -> {orig}")
+    print(f"restored to {orig}")
+
+
+def notify(level, summary, problems, quarantined=False):
+    clam = [p for p in problems if p.startswith("ClamAV: ")]
+    if clam:
+        if "(phishing)" in clam[0]:
+            title = "⚠ Phishing email"
+        elif "(risky attachment)" in clam[0]:
+            title = "⚠ Risky email attachment"
+        else:
+            title = "⚠ Dangerous email (malware)"
+        if quarantined:
+            title += " — quarantined"
+    else:
+        title = "⚠ Possibly spoofed email" if level == "alert" else "Email failed some checks"
+    body = summary + "\n• " + "\n• ".join(problems)
+    urgency = "critical" if level == "alert" else "normal"
+    try:
+        subprocess.run(["notify-send", "-a", "Mail check", "-u", urgency,
+                        "-i", "mail-unread", title, body], check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def handle(path, quiet=False):
+    try:
+        level, summary, problems = check_message(path)
+    except Exception as e:                       # unreadable / half-written file
+        log(f"ERROR {path}: {e}")
+        return None
+    log(f"{level.upper():7} {summary} | {'; '.join(problems)} | {path}")
+    dest = quarantine_if_needed(path, problems)
+    if not quiet and level in ("alert", "warn"):
+        notify(level, summary, problems, quarantined=dest is not None)
+    return level, summary, problems
+
+
+def is_message(path):
+    p = Path(path)
+    return (p.suffix.lower() == ".eml" and p.is_file()
+            and not any(part in SKIP_DIRS for part in p.parts))
+
+
+# --- modes ---------------------------------------------------------------------
+
+def watch():
+    if not MAIL_DIR.is_dir():
+        sys.exit(f"mail folder not found: {MAIL_DIR}")
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    seen = set(SEEN_FILE.read_text().splitlines()) if SEEN_FILE.exists() else set()
+    log(f"watching {MAIL_DIR}")
+    proc = subprocess.Popen(
+        ["inotifywait", "-m", "-r", "-q", "-e", "close_write,moved_to",
+         "--format", "%w%f", str(MAIL_DIR)],
+        stdout=subprocess.PIPE, text=True)
+    with open(SEEN_FILE, "a") as seen_fh:
+        for line in proc.stdout:
+            path = line.rstrip("\n")
+            if path in seen or not is_message(path):
+                continue
+            time.sleep(0.5)                      # let Vivaldi finish writing
+            if handle(path) is not None:
+                seen.add(path)
+                seen_fh.write(path + "\n")
+                seen_fh.flush()
+    sys.exit(proc.wait())
+
+
+def scan_all(alerts_only, do_quarantine=False):
+    counts = {}
+    files = [p for p in sorted(MAIL_DIR.rglob("*.eml")) if is_message(p)]
+    hits = {}
+    if USE_CLAMAV:
+        print(f"asking ClamAV about {len(files)} messages…", file=sys.stderr)
+        hits = {}
+        for i in range(0, len(files), 500):      # one clamdscan call per 500 files
+            h = clamav_scan(files[i:i + 500])
+            if h is None:
+                print("ClamAV not reachable (is clamav-daemon running?) — skipping its check", file=sys.stderr)
+                hits = {}
+                break
+            hits.update(h)
+    for p in files:
+        try:
+            level, summary, problems = check_message(p, clam_sig=hits.get(str(p), ""))
+        except Exception as e:
+            level, summary, problems = "error", str(p), [str(e)]
+        counts[level] = counts.get(level, 0) + 1
+        if do_quarantine and level != "error" and quarantine_if_needed(p, problems):
+            counts["quarantined"] = counts.get("quarantined", 0) + 1
+        if level in ("alert", "warn") or (not alerts_only and level == "error"):
+            print(f"[{level.upper()}] {summary}\n    " + "\n    ".join(problems) + f"\n    {p}")
+    print("\nSummary: " + ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--check", metavar="FILE")
+    ap.add_argument("--scan-all", action="store_true")
+    ap.add_argument("--alerts-only", action="store_true")
+    ap.add_argument("--quarantine", action="store_true", help="with --scan-all: quarantine flagged attachments")
+    ap.add_argument("--list-quarantine", action="store_true")
+    ap.add_argument("--restore", metavar="QFILE")
+    ap.add_argument("--no-clamav", action="store_true", help="skip the ClamAV phishing/malware check")
+    a = ap.parse_args()
+    global USE_CLAMAV
+    USE_CLAMAV = not a.no_clamav
+    if a.list_quarantine:
+        list_quarantine()
+    elif a.restore:
+        restore(a.restore)
+    elif a.check:
+        level, summary, problems = check_message(a.check)
+        print(f"[{level.upper()}] {summary}\n  " + "\n  ".join(problems))
+    elif a.scan_all:
+        scan_all(a.alerts_only, a.quarantine)
+    else:
+        watch()
+
+
+if __name__ == "__main__":
+    main()

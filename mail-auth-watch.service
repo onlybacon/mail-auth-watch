@@ -1,0 +1,14 @@
+[Unit]
+Description=mail-auth-watch: warn about spoofed, phishing and dangerous email in Vivaldi Mail
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/mail-auth-watch
+# Different Vivaldi profile or Flatpak? Set the mail folder here:
+#Environment=MAIL_AUTH_WATCH_DIR=%h/.var/app/com.vivaldi.Vivaldi/config/vivaldi/Default/Mail
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
